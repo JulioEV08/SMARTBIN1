@@ -7,11 +7,16 @@ import {
   HandAnimationTrigger,
   RightTabId,
   ShelfContext,
-  SkuItem,
   SlotState,
   SmartShelfState,
   SqlQueryResult,
 } from '../types/smartshelf';
+import {
+  applyStandaloneAction,
+  buildAllStandaloneSkus,
+  buildStandaloneExperiments,
+  runStandaloneSql,
+} from './standaloneEngine';
 
 const FALLBACK_CNC_SLOTS: SlotState[] = [
   {
@@ -475,60 +480,6 @@ const FALLBACK_COFFEE_SLOTS: SlotState[] = [
   },
 ];
 
-const FALLBACK_BC_SKUS: SkuItem[] = [
-  {
-    id: 7,
-    code: 'CNC-B01',
-    name: 'Machuelo HSS M8x1.25',
-    context: 'CNC_MRO',
-    abc_class: 'B',
-    mode: 'DISCRETE',
-    unit_mass_g: 28,
-    cv_m: 0.02,
-    unit_cost_mxn: 95,
-    stock_qty: 14,
-    stock_grams: 392,
-    min_threshold: 6,
-    daily_usage_rate: 1.5,
-    supplier_name: 'Herramientas Regiomontanas Apodaca',
-    downtime_cost_hr_mxn: 1200,
-  },
-  {
-    id: 13,
-    code: 'CNC-C01',
-    name: 'Tornillo Allen M4x16 Pavonado',
-    context: 'CNC_MRO',
-    abc_class: 'C',
-    mode: 'DISCRETE',
-    unit_mass_g: 2.1,
-    cv_m: 0.035,
-    unit_cost_mxn: 0.6,
-    stock_qty: 320,
-    stock_grams: 672,
-    min_threshold: 100,
-    daily_usage_rate: 28,
-    supplier_name: 'Tornillos y Tuercas Colón MTY',
-    downtime_cost_hr_mxn: 250,
-  },
-  {
-    id: 15,
-    code: 'CNC-C03',
-    name: 'Cinta Teflón Industrial 1/2"',
-    context: 'CNC_MRO',
-    abc_class: 'C',
-    mode: 'DISCRETE',
-    unit_mass_g: 11,
-    cv_m: 0.04,
-    unit_cost_mxn: 12.5,
-    stock_qty: 18,
-    stock_grams: 198,
-    min_threshold: 8,
-    daily_usage_rate: 2.5,
-    supplier_name: 'Ferretería Industrial Churubusco',
-    downtime_cost_hr_mxn: 200,
-  },
-];
-
 const INITIAL_FALLBACK_STATE: SmartShelfState = {
   active_context: 'CNC_MRO',
   hub: {
@@ -548,7 +499,7 @@ const INITIAL_FALLBACK_STATE: SmartShelfState = {
     timestamp: new Date().toISOString(),
   },
   slots: FALLBACK_CNC_SLOTS,
-  skus: FALLBACK_BC_SKUS,
+  skus: buildAllStandaloneSkus('CNC_MRO', FALLBACK_CNC_SLOTS),
   recent_events: [],
   unresolved_events: [],
   whatsapp_alerts: [
@@ -672,7 +623,8 @@ export const useSmartShelfStore = create<SmartShelfStore>((set, get) => ({
   fetchInitialState: async () => {
     try {
       const res = await fetch('/api/state');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) throw new Error(`HTTP ${res.status}`);
       const data: SmartShelfState = await res.json();
       set((prev) => ({
         shelf: data,
@@ -689,14 +641,27 @@ export const useSmartShelfStore = create<SmartShelfStore>((set, get) => ({
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let disposed = false;
+    let failedAttempts = 0;
+
+    // Skip WS polling on pure static hosts (Netlify / GitHub Pages / Cloudflare Pages)
+    const host = window.location.hostname;
+    const isStaticHost =
+      host.endsWith('netlify.app') ||
+      host.endsWith('github.io') ||
+      host.endsWith('pages.dev') ||
+      host.endsWith('vercel.app');
+    if (isStaticHost) {
+      return () => {};
+    }
 
     const connect = () => {
-      if (disposed) return;
+      if (disposed || failedAttempts >= 3) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${proto}//${window.location.host}/ws/live`;
       ws = new WebSocket(url);
 
       ws.onopen = () => {
+        failedAttempts = 0;
         if (!disposed) set({ wsConnected: true, backendConnected: true });
       };
 
@@ -720,8 +685,11 @@ export const useSmartShelfStore = create<SmartShelfStore>((set, get) => ({
 
       ws.onclose = () => {
         if (!disposed) {
+          failedAttempts += 1;
           set({ wsConnected: false });
-          reconnectTimer = window.setTimeout(connect, 3000);
+          if (failedAttempts < 3) {
+            reconnectTimer = window.setTimeout(connect, 3000);
+          }
         }
       };
 
@@ -751,7 +719,8 @@ export const useSmartShelfStore = create<SmartShelfStore>((set, get) => ({
     set({ isBusy: true });
     try {
       const res = await fetch(`/api/context/${ctx}`, { method: 'POST' });
-      if (!res.ok) throw new Error('Context switch failed');
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) throw new Error('Context switch failed');
       const data: SmartShelfState = await res.json();
       set((prev) => ({
         shelf: data,
@@ -763,16 +732,23 @@ export const useSmartShelfStore = create<SmartShelfStore>((set, get) => ({
       }));
     } catch {
       const prev = get().shelf;
-      const fallbackSlots = ctx === 'CNC_MRO' ? FALLBACK_CNC_SLOTS : FALLBACK_COFFEE_SLOTS;
+      const fallbackSlots = structuredClone(ctx === 'CNC_MRO' ? FALLBACK_CNC_SLOTS : FALLBACK_COFFEE_SLOTS);
+      const allSkus = buildAllStandaloneSkus(ctx, fallbackSlots);
       set((st) => ({
         shelf: {
           ...prev,
           active_context: ctx,
-          slots: structuredClone(fallbackSlots),
+          slots: fallbackSlots,
+          skus: allSkus,
+          kpis: {
+            ...prev.kpis,
+            software_bc_skus: allSkus.filter((s) => s.abc_class !== 'A').length,
+          },
         },
         isBusy: false,
         stateVersion: st.stateVersion + 1,
-        lastActionNote: `Vista local cambiada a ${ctx} (sin conexión backend)`,
+        mPreBySlot: Object.fromEntries(fallbackSlots.map((s) => [s.slot_id, s.current_mass_g])),
+        lastActionNote: `Contexto activo: ${ctx === 'CNC_MRO' ? 'Taller CNC / MRO' : 'Barra de Café Granel'}`,
       }));
     }
   },
@@ -826,8 +802,9 @@ export const useSmartShelfStore = create<SmartShelfStore>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
       });
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) {
+        const errBody = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
         throw new Error(errBody.detail || `HTTP ${res.status}`);
       }
       const data = await res.json();
@@ -871,101 +848,23 @@ export const useSmartShelfStore = create<SmartShelfStore>((set, get) => ({
         set({ isBusy: false });
       }
     } catch {
-      // Offline preview fallback
-      const cur = structuredClone(get().shelf);
-      const prevSlots = structuredClone(cur.slots);
-      const target = cur.slots.find((s) => s.slot_id === slotId);
-
-      if (action === 'compressor_toggle') {
-        cur.hub.compressor_on = !cur.hub.compressor_on;
-        cur.hub.vibration_rms_g = cur.hub.compressor_on ? 0.142 : 0.012;
-        cur.hub.vibration_frozen = cur.hub.compressor_on;
-      } else if (action === 'hub_crash_toggle') {
-        cur.hub.hub_crashed = !cur.hub.hub_crashed;
-        cur.hub.online = !cur.hub.hub_crashed && cur.hub.power_mains_ok;
-        cur.slots.forEach((s) => {
-          s.state = cur.hub.hub_crashed ? 'MANUAL_DEGRADED' : 'IDLE';
-          s.led_color = cur.hub.hub_crashed ? 'AMBER' : 'GREEN';
-        });
-      } else if (action === 'blackout_start') {
-        cur.hub.power_mains_ok = false;
-        cur.hub.online = false;
-        cur.hub.supercap_charge_pct = 24;
-        cur.slots.forEach((s) => {
-          s.state = 'OFFLINE';
-          s.led_color = 'OFF';
-        });
-      } else if (action === 'blackout_restore') {
-        cur.hub.power_mains_ok = true;
-        cur.hub.online = !cur.hub.hub_crashed;
-        cur.hub.supercap_charge_pct = 100;
-        cur.slots.forEach((s) => {
-          s.state = 'IDLE';
-          s.led_color = 'GREEN';
-        });
-      } else if (action === 'remove_bin' && target) {
-        target.state = 'BIN_REMOVED';
-        target.led_color = payload.accelerate_timeout ? 'RED' : 'BLUE';
-        target.current_mass_g = 0;
-        target.net_mass_g = 0;
-      } else if (action === 'return_bin' && target) {
-        target.state = 'IDLE';
-        target.led_color = 'GREEN';
-        target.stock_qty = Math.max(0, target.stock_qty - (payload.qty ?? 2));
-        target.stock_grams =
-          target.mode === 'BULK' ? Math.max(0, target.stock_grams - 60) : target.stock_qty * target.unit_mass_g;
-        target.net_mass_g = target.stock_grams;
-        target.current_mass_g = target.tare_g + target.stock_grams;
-      } else if (action === 'picking' && target) {
-        const q = payload.qty ?? 2;
-        if (target.mode === 'BULK') {
-          const g = payload.grams ?? q * target.unit_mass_g;
-          target.stock_grams = Math.max(0, target.stock_grams - g);
-          target.stock_qty = Math.round(target.stock_grams / target.unit_mass_g);
-        } else {
-          target.stock_qty = Math.max(0, target.stock_qty - q);
-          target.stock_grams = target.stock_qty * target.unit_mass_g;
-        }
-        target.net_mass_g = target.stock_grams;
-        target.current_mass_g = target.tare_g + target.stock_grams;
-      } else if (action === 'restock' && target) {
-        if (target.mode === 'BULK') {
-          target.stock_grams += payload.grams ?? 1000;
-          target.stock_qty = Math.round(target.stock_grams / target.unit_mass_g);
-        } else {
-          target.stock_qty += payload.qty ?? 15;
-          target.stock_grams = target.stock_qty * target.unit_mass_g;
-        }
-        target.net_mass_g = target.stock_grams;
-        target.current_mass_g = target.tare_g + target.stock_grams;
-        target.led_color = 'GREEN';
-      } else if (action === 'temp_c') {
-        cur.hub.temp_c = payload.temp_c ?? payload.value ?? 25;
-      } else if (action === 'tof_dust_level') {
-        const dust = payload.dust_pct ?? payload.value ?? 50;
-        cur.hub.tof_dust_pct = dust;
-        const trans = Math.max(8, Math.round((100 - 0.88 * dust) * 10) / 10);
-        cur.slots.forEach((s) => {
-          s.tof_transmittance_pct = trans;
-        });
-      } else if (action === 'reset') {
-        cur.slots = structuredClone(
-          cur.active_context === 'CNC_MRO' ? FALLBACK_CNC_SLOTS : FALLBACK_COFFEE_SLOTS
-        );
-        cur.hub.power_mains_ok = true;
-        cur.hub.hub_crashed = false;
-        cur.hub.online = true;
-        cur.hub.compressor_on = false;
-        cur.hub.vibration_rms_g = 0.012;
-        cur.hub.vibration_frozen = false;
-      }
-
+      // Full standalone browser cyber-physical fallback (for static 1-link deployments)
+      const prevSlots = structuredClone(get().shelf.slots);
+      const { state: nextState, note } = applyStandaloneAction(
+        get().shelf,
+        payload,
+        slotId,
+        (ctx) => structuredClone(ctx === 'CNC_MRO' ? FALLBACK_CNC_SLOTS : FALLBACK_COFFEE_SLOTS)
+      );
       set((prev) => ({
-        shelf: cur,
+        shelf: nextState,
         isBusy: false,
         stateVersion: prev.stateVersion + 1,
-        mPreBySlot: computeUpdatedMPre(prevSlots, cur.slots, prev.mPreBySlot),
-        lastActionNote: `Simulación autónoma: ${action}`,
+        mPreBySlot:
+          action === 'reset'
+            ? Object.fromEntries(nextState.slots.map((s) => [s.slot_id, s.current_mass_g]))
+            : computeUpdatedMPre(prevSlots, nextState.slots, prev.mPreBySlot),
+        lastActionNote: note,
       }));
     }
   },
@@ -978,15 +877,41 @@ export const useSmartShelfStore = create<SmartShelfStore>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ confirmed_qty: confirmedQty, approve: true, notes }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.state) {
-          set((prev) => ({
-            shelf: data.state as SmartShelfState,
-            stateVersion: prev.stateVersion + 1,
-            lastActionNote: `Evento ${eventUid} resuelto`,
-          }));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (data.state) {
+        set((prev) => ({
+          shelf: data.state as SmartShelfState,
+          stateVersion: prev.stateVersion + 1,
+          lastActionNote: `Evento ${eventUid} resuelto`,
+        }));
+      }
+    } catch {
+      const cur = structuredClone(get().shelf);
+      const ev = cur.recent_events.find((e) => e.event_uid === eventUid);
+      if (ev) {
+        ev.resolved = true;
+        const sl = cur.slots.find((s) => s.slot_id === ev.slot_id);
+        if (sl) {
+          if (ev.route === 'NEEDS_CONFIRM') {
+            const q = confirmedQty ?? ev.k_hat;
+            sl.stock_qty = Math.max(0, sl.stock_qty - q);
+            sl.stock_grams = Math.round(sl.stock_qty * sl.unit_mass_g * 100) / 100;
+            sl.net_mass_g = sl.stock_grams;
+            sl.current_mass_g = Math.round((sl.tare_g + sl.stock_grams) * 100) / 100;
+          } else {
+            sl.current_mass_g = Math.round((sl.tare_g + sl.stock_grams) * 100) / 100;
+          }
+          sl.state = 'IDLE';
+          sl.led_color = 'GREEN';
         }
+        cur.unresolved_events = cur.recent_events.filter((e) => !e.resolved);
+        cur.kpis.unresolved_events = cur.unresolved_events.length;
+        set((prev) => ({
+          shelf: cur,
+          stateVersion: prev.stateVersion + 1,
+          lastActionNote: `Evento ${eventUid} resuelto`,
+        }));
       }
     } finally {
       set({ isBusy: false });
@@ -994,23 +919,35 @@ export const useSmartShelfStore = create<SmartShelfStore>((set, get) => ({
   },
 
   runSqlQuery: async (query, limit = 200) => {
-    const res = await fetch('/api/sql', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, limit }),
-    });
-    const body = await res.json();
-    if (!res.ok) {
-      throw new Error(body.detail || `Error HTTP ${res.status}`);
+    try {
+      const res = await fetch('/api/sql', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, limit }),
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('STATIC_MODE');
+      }
+      const body = await res.json();
+      if (!res.ok) {
+        throw new Error(body.detail || `Error HTTP ${res.status}`);
+      }
+      return body as SqlQueryResult;
+    } catch (err) {
+      if (err instanceof Error && !err.message.includes('STATIC_MODE') && !err.message.includes('Failed to fetch') && !err.message.includes('NetworkError')) {
+        throw err;
+      }
+      return runStandaloneSql(get().shelf, query, limit);
     }
-    return body as SqlQueryResult;
   },
 
   runExperiments: async () => {
     set({ experimentsLoading: true });
     try {
       const res = await fetch('/api/experiments/run', { method: 'POST' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) throw new Error(`HTTP ${res.status}`);
       const data: ExperimentsResponse = await res.json();
       set({
         experimentsData: data,
@@ -1020,8 +957,13 @@ export const useSmartShelfStore = create<SmartShelfStore>((set, get) => ({
       });
       return data;
     } catch {
-      set({ experimentsLoading: false });
-      return null;
+      const data = buildStandaloneExperiments();
+      set({
+        experimentsData: data,
+        experimentsLoading: false,
+        lastActionNote: 'Suite de 4 Experimentos MIT/Q1 completada (seed=42)',
+      });
+      return data;
     }
   },
 }));

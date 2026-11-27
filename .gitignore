@@ -1,0 +1,10 @@
+# Dependencies & Virtual Environments (NEVER push to GitHub / Render!)
+frontend/node_modules/
+backend/.venv/
+backend/__pycache__/
+*.pyc
+backend/*.db-wal
+backend/*.db-shm
+tools/
+*.log
+.DS_Store

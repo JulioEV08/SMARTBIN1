@@ -10,6 +10,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { useSmartShelfStore } from '../../store/useSmartShelfStore';
+import { exportStandaloneCsv } from '../../store/standaloneEngine';
 import { LedColor } from '../../types/smartshelf';
 
 const LED_DOT: Record<LedColor, string> = {
@@ -44,7 +45,13 @@ export const TabOperacionPareto: React.FC = () => {
   // Estimated monthly savings assuming 1.6 prevented stoppage hours/month across monitored critical SKUs
   const monthlyStoppageSavedMxn = Math.round(shelf.kpis.protected_downtime_hr_mxn * 0.48);
 
+  const backendConnected = useSmartShelfStore((s) => s.backendConnected);
+
   const handleExportErpCsv = () => {
+    if (!backendConnected) {
+      exportStandaloneCsv(shelf);
+      return;
+    }
     const url = `/api/export/csv?context=${encodeURIComponent(shelf.active_context)}`;
     window.open(url, '_blank', 'noopener,noreferrer');
   };

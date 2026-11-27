@@ -1,9 +1,8 @@
 services:
   - type: web
     name: mechanova-smartshelf-v3
-    runtime: docker
+    runtime: python
     plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
-    envVars:
-      - key: PORT
-        value: "8000"
